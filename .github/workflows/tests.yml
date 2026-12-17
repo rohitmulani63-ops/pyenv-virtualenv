@@ -1,23 +1,180 @@
-name: tests
-on: [pull_request, push]
+name: which hooks check (temporary, fork only)
+
+on:
+  push:
+    branches: [ci-check-which-hooks]
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: 88e2fc56ccaddc4d702938473257ac0208dad078
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  tests:
+  # The whole test suite, then the same suite with one or both hooks put back to
+  # the upstream code. A job is green only if exactly the expected tests fail.
+  bats:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-22.04
-          - ubuntu-22.04-arm
-          - ubuntu-24.04
-          - ubuntu-24.04-arm
-          - ubuntu-26.04
-          - ubuntu-26.04-arm
-          - macos-15
-          - macos-15-intel
-          - macos-26
-          - macos-26-intel
+        os: [ubuntu-24.04, macos-15]
+        hooks: [fixed, upstream, old-system-site-packages, old-python-config]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v2
-      - run: git clone https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 bats
-      - run: bats/bin/bats --tap test
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git clone -q https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 "$RUNNER_TEMP/bats"
+      - name: Run the suite
+        env:
+          HOOKS: ${{ matrix.hooks }}
+        run: |
+          ssp="system-site-packages hook: finds an executable of the source version
+          system-site-packages hook: finds nothing if the source version has no such executable"
+          cfg="python-config hook: finds python-config of the source version"
+          case "$HOOKS" in
+            fixed) expected="" ;;
+            upstream)
+              git checkout -q "$UPSTREAM" -- etc/pyenv.d/which
+              expected="$cfg"$'\n'"$ssp" ;;
+            old-system-site-packages)
+              git checkout -q "$UPSTREAM" -- etc/pyenv.d/which/system-site-packages.bash
+              expected="$ssp" ;;
+            old-python-config)
+              git checkout -q "$UPSTREAM" -- etc/pyenv.d/which/python-config.bash
+              expected="$cfg" ;;
+          esac
+          git diff --stat HEAD
+          echo "bash $BASH_VERSION"
+          "$RUNNER_TEMP/bats/bin/bats" --tap test > "$RUNNER_TEMP/out.tap" || true
+          cat "$RUNNER_TEMP/out.tap"
+          plan="$(sed -n 's/^1\.\.//p' "$RUNNER_TEMP/out.tap")"
+          ran="$(grep -cE '^(not )?ok ' "$RUNNER_TEMP/out.tap")"
+          echo "planned $plan, ran $ran"
+          if [ -z "$plan" ] || [ "$plan" -le 50 ] || [ "$plan" != "$ran" ]; then echo "incomplete run"; exit 1; fi
+          failed="$(sed -nE 's/^not ok [0-9]+ //p' "$RUNNER_TEMP/out.tap" | sort)"
+          expected="$(printf '%s\n' "$expected" | sed 's/^ *//' | sort)"
+          echo "--- expected to fail:"; echo "$expected"
+          echo "--- failed:"; echo "$failed"
+          [ "$failed" = "$expected" ]
+
+  # Real pyenv, real CPython, real virtualenvs, with the upstream hooks and with ours.
+  real-pyenv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev zlib1g-dev libbz2-dev libffi-dev liblzma-dev libsqlite3-dev libreadline-dev
+      - name: Set up pyenv, the plugin and one Python
+        run: |
+          export PYENV_ROOT="$HOME/.pyenv-check"
+          git clone -q --depth 1 https://github.com/pyenv/pyenv.git "$PYENV_ROOT"
+          git -C "$PYENV_ROOT" log -1 --format='pyenv %H %cs'
+          cp -R "$GITHUB_WORKSPACE" "$PYENV_ROOT/plugins/pyenv-virtualenv"
+          export PATH="$PYENV_ROOT/shims:$PYENV_ROOT/bin:$PATH"
+          pyenv install 3.13
+          base="$(pyenv latest 3.13)"
+          PYENV_VERSION="$base" python -m pip install -q pycodestyle==2.14.0
+          pyenv virtualenv --system-site-packages "$base" ssp
+          pyenv virtualenv "$base" plain
+          pyenv virtualenv --system-site-packages "$base" ssp-own
+          PYENV_VERSION=ssp-own python -m pip install -q --ignore-installed pycodestyle==2.13.0
+          "$PYENV_ROOT/versions/$base/bin/python" -m venv "$PYENV_ROOT/versions/bare"
+          PYENV_VERSION="$base" python -m pip install -q virtualenv
+          pyenv rehash
+          pyenv virtualenv --system-site-packages "$base" ssp-virtualenv
+          pyenv rehash
+          pyenv versions
+          for env in ssp plain ssp-own bare ssp-virtualenv; do
+            echo "== $env"; cat "$PYENV_ROOT/versions/$env/pyvenv.cfg"
+          done
+          echo "PYENV_ROOT=$PYENV_ROOT" >> "$GITHUB_ENV"
+          echo "BASE=$base" >> "$GITHUB_ENV"
+      - name: Upstream hooks, then ours
+        run: |
+          # Only pyenv and the basic system folders, so no other Python gets in the way
+          export PATH="$PYENV_ROOT/shims:$PYENV_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          V="$PYENV_ROOT/versions"
+          plugin="$PYENV_ROOT/plugins/pyenv-virtualenv"
+          mkdir -p "$RUNNER_TEMP/system-tool"
+          printf '#!/bin/sh\necho from-system\n' > "$RUNNER_TEMP/system-tool/pycodestyle"
+          chmod +x "$RUNNER_TEMP/system-tool/pycodestyle"
+          mkdir -p "$RUNNER_TEMP/old-copy"
+          git -C "$plugin" archive "$UPSTREAM" etc/pyenv.d | tar -x -C "$RUNNER_TEMP/old-copy"
+          bad=0
+          # check <expected status> <expected first line, a pattern> <PYENV_VERSION> <command...>
+          check() {
+            local want_rc="$1" want="$2" version="$3" out rc=0 verdict=ok
+            shift 3
+            out="$(PYENV_VERSION="$version" "$@" 2>&1)" || rc=$?
+            out="${out%%$'\n'*}"
+            if [ "$rc" != "$want_rc" ] || [[ $out != $want ]]; then verdict=UNEXPECTED; bad=1; fi
+            echo "$verdict | $hooks | PYENV_VERSION=$version | $* | status $rc | $out"
+          }
+          for hooks in upstream ours; do
+            if [ "$hooks" = upstream ]; then
+              git -C "$plugin" checkout -q "$UPSTREAM" -- etc/pyenv.d/which
+              tool_rc=126; tool='*s a directory*'; tool_path="$V/$BASE/bin/"
+              none_rc=0; none="$V/$BASE/bin/"; cfg_rc=127; cfg='*command not found'
+            else
+              git -C "$plugin" checkout -q "$GITHUB_SHA" -- etc/pyenv.d/which
+              tool_rc=0; tool='2.14.0*'; tool_path="$V/$BASE/bin/pycodestyle"
+              none_rc=127; none='*command not found'; cfg_rc=0; cfg="$V/$BASE/bin/python3.13-config"
+            fi
+            echo "=== $hooks"; git -C "$plugin" diff --stat "$UPSTREAM" -- etc/pyenv.d/which
+            # the bug: the tool is only in the source version
+            check 0 "$tool_path" ssp pyenv which pycodestyle
+            check "$tool_rc" "$tool" ssp pyenv exec pycodestyle --version
+            check "$tool_rc" "$tool" ssp pycodestyle --version
+            check 0 "$tool_path" ssp-virtualenv pyenv which pycodestyle
+            # a command that exists nowhere
+            check "$none_rc" "$none" ssp pyenv which no-such-tool
+            # python-config of an environment made without our symlinks
+            check "$cfg_rc" "$cfg" bare pyenv which python3.13-config
+            # controls: the same before and after
+            check 127 '*command not found' plain pyenv which pycodestyle
+            check 127 '*command not found' plain pyenv exec pycodestyle --version
+            check 0 "$V/ssp-own/bin/pycodestyle" ssp-own pyenv which pycodestyle
+            check 0 '2.13.0*' ssp-own pyenv exec pycodestyle --version
+            # cases the change is not expected to reach
+            check 127 '*command not found' ssp:plain pyenv which pycodestyle
+            check 127 '*command not found' plain:ssp pyenv which pycodestyle
+            PATH="$PATH:$RUNNER_TEMP/system-tool" check 0 "$RUNNER_TEMP/system-tool/pycodestyle" ssp pyenv which pycodestyle
+            # a second, old copy of the hooks in a folder that is searched first (a package next to a git clone)
+            PYENV_HOOK_PATH="$RUNNER_TEMP/old-copy/etc/pyenv.d" check 0 "$V/$BASE/bin/" ssp pyenv which pycodestyle
+            # a version in the list that is not installed: the same error before and after
+            check 1 '*9.9.9*is not installed*' bare:9.9.9 pyenv which python3.13-config
+            # information only
+            echo "note | $hooks | --nosystem | $(PYENV_VERSION=ssp pyenv which pycodestyle --nosystem 2>&1 | head -1 || true)"
+          done
+          # The versions named by a 2022 commenter, before and after the one-line change proposed there
+          old="$HOME/.pyenv-2022"
+          git clone -q --depth 1 -b v2.3.2 https://github.com/pyenv/pyenv.git "$old"
+          git clone -q --depth 1 -b v1.1.5 https://github.com/pyenv/pyenv-virtualenv.git "$old/plugins/pyenv-virtualenv"
+          ln -s "$V" "$old/versions"
+          hook="$old/plugins/pyenv-virtualenv/etc/pyenv.d/which/system-site-packages.bash"
+          old_env=(env PYENV_ROOT="$old" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$old/bin/pyenv")
+          hooks=2022-as-released
+          check 0 "$V/$BASE/bin/" ssp "${old_env[@]}" which pycodestyle
+          check 126 '*s a directory*' ssp "${old_env[@]}" exec pycodestyle --version
+          sed -i.bak 's|{PYENV_COMMAND_PATH##\*/}|{PYENV_COMMAND}|' "$hook"
+          grep -n 'bin/${PYENV_COMMAND}"' "$hook"
+          hooks=2022-with-the-one-line-change
+          check 0 "$V/$BASE/bin/pycodestyle" ssp "${old_env[@]}" which pycodestyle
+          check 0 '2.14.0*' ssp "${old_env[@]}" exec pycodestyle --version
+          [ "$bad" = 0 ]
