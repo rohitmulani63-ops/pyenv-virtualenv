@@ -1,0 +1,38 @@
+name: pyenv 3348 mustfail-2 (temporary, fork only)
+on:
+  push:
+    branches: [ci-check/pyenv-3348-mustfail-2]
+
+permissions:
+  contents: read
+
+jobs:
+  mustfail:
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [host, docker-3.2.57, docker-gnu-3.2.57]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: rohitmulani63-ops/pyenv
+          ref: 7bf3aef2f62a01cfdc8f85697b48ab4231f0afa3
+          path: pyenv
+          fetch-depth: 0
+          persist-credentials: false
+      - working-directory: pyenv
+        run: |
+          git checkout a0f027d1ecdcaffa264a59dfc45d3529696e79bd -- plugins/python-build/test/mirror.bats
+          git rev-parse HEAD
+          git diff --stat HEAD
+      - if: matrix.how == 'host'
+        working-directory: pyenv
+        run: BATS_FILE_FILTER=mirror.bats make test-python-build
+      - if: matrix.how == 'docker-3.2.57'
+        working-directory: pyenv
+        run: BATS_FILE_FILTER=mirror.bats make test-python-build-docker-3.2.57
+      - if: matrix.how == 'docker-gnu-3.2.57'
+        working-directory: pyenv
+        run: BATS_FILE_FILTER=mirror.bats make test-python-build-docker-gnu-3.2.57
