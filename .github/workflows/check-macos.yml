@@ -1,0 +1,37 @@
+name: python-config new tests on master, macos-15 (temporary, fork only)
+
+on:
+  push:
+    branches: ['ci-check/**']
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: 9f25f63e6f6fad34c4b67c7ef3bf6924f4560e30
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bats:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git clone -q https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 "$RUNNER_TEMP/bats"
+      - name: Whole bats suite
+        run: |
+          git log -1 --format='tested commit %H %s'
+          git diff --stat "$UPSTREAM" HEAD -- etc test
+          echo "bash $BASH_VERSION"
+          "$RUNNER_TEMP/bats/bin/bats" --tap test | tee "$RUNNER_TEMP/out.tap"
+      - name: Failed tests
+        if: always()
+        run: |
+          echo "planned: $(sed -n 's/^1\.\.//p' "$RUNNER_TEMP/out.tap"), ran: $(grep -cE '^(not )?ok ' "$RUNNER_TEMP/out.tap")"
+          grep '^not ok' "$RUNNER_TEMP/out.tap" || echo "no failed tests"
