@@ -1,0 +1,120 @@
+name: python-config hook check on macos-15 (temporary, fork only)
+
+on:
+  push:
+    branches: ['ci-check/**']
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: 9f25f63e6f6fad34c4b67c7ef3bf6924f4560e30
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bats:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git clone -q https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 "$RUNNER_TEMP/bats"
+      - name: Whole bats suite
+        run: |
+          git log -1 --format='tested commit %H %s'
+          git diff --stat "$UPSTREAM" HEAD -- etc test
+          echo "bash $BASH_VERSION"
+          "$RUNNER_TEMP/bats/bin/bats" --tap test | tee "$RUNNER_TEMP/out.tap"
+      - name: Failed tests
+        if: always()
+        run: |
+          echo "planned: $(sed -n 's/^1\.\.//p' "$RUNNER_TEMP/out.tap"), ran: $(grep -cE '^(not )?ok ' "$RUNNER_TEMP/out.tap")"
+          grep '^not ok' "$RUNNER_TEMP/out.tap" || echo "no failed tests"
+  # Real pyenv (upstream master), real CPython, real environments; the upstream hook, then ours.
+  real-pyenv:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev zlib1g-dev libbz2-dev libffi-dev liblzma-dev libsqlite3-dev libreadline-dev
+      - name: Set up pyenv, the plugin, one Python and three environments
+        run: |
+          export PYENV_ROOT="$HOME/.pyenv-check"
+          git clone -q --depth 1 https://github.com/pyenv/pyenv.git "$PYENV_ROOT"
+          git -C "$PYENV_ROOT" log -1 --format='pyenv %H %cs'
+          cp -R "$GITHUB_WORKSPACE" "$PYENV_ROOT/plugins/pyenv-virtualenv"
+          export PATH="$PYENV_ROOT/shims:$PYENV_ROOT/bin:$PATH"
+          pyenv install 3.13
+          base="$(pyenv latest 3.13)"
+          V="$PYENV_ROOT/versions"
+          # made by pyenv-virtualenv today: it links python*-config into the env
+          pyenv virtualenv "$base" made
+          # made by pyenv-virtualenv, without those links, like an env made before they were added
+          pyenv virtualenv "$base" old
+          rm -f "$V/old/bin/"python*-config
+          # made by the venv module directly, which never adds python-config
+          "$V/$base/bin/python" -m venv "$V/bare"
+          pyenv rehash
+          pyenv versions
+          for env in "$base" made old bare; do
+            echo "== $env/bin:" $(cd "$V/$env/bin" && ls -d python*-config 2>/dev/null)
+          done
+          echo "PYENV_ROOT=$PYENV_ROOT" >> "$GITHUB_ENV"
+          echo "BASE=$base" >> "$GITHUB_ENV"
+      - name: Upstream hook, then ours
+        run: |
+          # Only pyenv and the basic system folders, so no other Python gets in the way
+          export PATH="$PYENV_ROOT/shims:$PYENV_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          eval "$(pyenv init -)"
+          eval "$(pyenv virtualenv-init -)"
+          V="$PYENV_ROOT/versions"
+          plugin="$PYENV_ROOT/plugins/pyenv-virtualenv"
+          cfg="python${BASE%.*}-config"
+          echo "system: $(command -v "$cfg" || echo "no $cfg"), $(command -v python3-config || echo "no python3-config")"
+          bad=0
+          # check <expected status> <expected first line, a pattern> <command...>
+          check() {
+            local want_rc="$1" want="$2" out rc=0 verdict=ok
+            shift 2
+            out="$("$@" 2>&1)" || rc=$?
+            out="${out%%$'\n'*}"
+            if [ "$rc" != "$want_rc" ] || [[ $out != $want ]]; then verdict=UNEXPECTED; bad=1; fi
+            echo "$verdict | $hooks hook | activated $env | $* | status $rc | $out"
+          }
+          for hooks in upstream ours; do
+            if [ "$hooks" = upstream ]; then
+              git -C "$plugin" checkout -q "$UPSTREAM" -- etc/pyenv.d/which/python-config.bash
+            else
+              git -C "$plugin" checkout -q "$GITHUB_SHA" -- etc/pyenv.d/which/python-config.bash
+            fi
+            echo "=== $hooks hook:"; git -C "$plugin" diff --stat "$UPSTREAM" -- etc/pyenv.d/which
+            for env in bare old made; do
+              pyenv activate "$env" || { echo "UNEXPECTED | activate $env failed"; bad=1; continue; }
+              if [ "$env" = made ]; then
+                # control: the env has its own link, the hook is not used
+                check 0 "$V/made/bin/$cfg" pyenv which "$cfg"
+                check 0 '/*' "$cfg" --prefix
+              elif [ "$hooks" = upstream ]; then
+                check 127 '*command not found' pyenv which "$cfg"
+                check 127 '*command not found' "$cfg" --prefix
+              else
+                check 0 "$V/$BASE/bin/$cfg" pyenv which "$cfg"
+                check 0 "*/versions/$BASE" "$cfg" --prefix
+              fi
+              # information only: the system may have its own python3-config, found before the hook runs
+              echo "note | $hooks hook | activated $env | pyenv which python3-config | $(pyenv which python3-config 2>&1 | head -1)"
+              pyenv deactivate || true
+            done
+          done
+          [ "$bad" = 0 ]
+
