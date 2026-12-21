@@ -1,0 +1,66 @@
+name: pyenv 3348 pass (temporary, fork only)
+on:
+  push:
+    branches: [ci-check/pyenv-3348-pass]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: rohitmulani63-ops/pyenv
+          ref: 66fda7c3771b4fc840960cb0984d03f29e694338
+          path: pyenv
+          fetch-depth: 0
+          persist-credentials: false
+      - working-directory: pyenv
+        run: git rev-parse HEAD && git log -1 --format='%H %P %s'
+      - if: runner.os == 'macOS'
+        run: HOMEBREW_NO_INSTALL_UPGRADE=1 brew install coreutils fish parallel
+      - working-directory: pyenv
+        run: make test
+
+  tests_docker:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [test-python-build-docker-3.2.57, test-python-build-docker-gnu-3.2.57]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: rohitmulani63-ops/pyenv
+          ref: 66fda7c3771b4fc840960cb0984d03f29e694338
+          path: pyenv
+          fetch-depth: 0
+          persist-credentials: false
+      - working-directory: pyenv
+        run: git rev-parse HEAD
+      - working-directory: pyenv
+        run: make ${{ matrix.target }}
+
+  check_whitespace:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: rohitmulani63-ops/pyenv
+          ref: 66fda7c3771b4fc840960cb0984d03f29e694338
+          path: pyenv
+          fetch-depth: 0
+          persist-credentials: false
+      - working-directory: pyenv
+        run: git rev-parse HEAD && git --version
+      - working-directory: pyenv
+        run: make check-whitespace
