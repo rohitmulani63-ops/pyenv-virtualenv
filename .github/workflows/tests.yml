@@ -1,5 +1,5 @@
 name: tests
-on: [pull_request, push]
+on: workflow_dispatch # fork ci-check branch only
 jobs:
   tests:
     strategy:
