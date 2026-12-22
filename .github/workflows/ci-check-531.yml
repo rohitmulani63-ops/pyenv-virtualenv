@@ -1,0 +1,42 @@
+name: reproduce 531 (temporary, fork only)
+on:
+  push:
+    branches: [ci-check/repro-531]
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [sync, real]
+        code:
+          - name: reported
+            pyenv: c6ea700cdf38ad3474b047f2586ae6a8be44d78a # v2.6.12
+            venv: e9b88cc3660ab6719d700544d720a770702c46e9 # v1.2.4
+          - name: master
+            pyenv: 7bf3aef2f62a01cfdc8f85697b48ab4231f0afa3
+            venv: 9f25f63e6f6fad34c4b67c7ef3bf6924f4560e30
+    name: ${{ matrix.scenario }} (${{ matrix.code.name }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: ci
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pyenv/pyenv
+          ref: ${{ matrix.code.pyenv }}
+          persist-credentials: false
+          path: pyenv
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pyenv/pyenv-virtualenv
+          ref: ${{ matrix.code.venv }}
+          persist-credentials: false
+          path: venv
+      - run: bash ci/.github/repro-531.sh ${{ matrix.scenario }}
