@@ -9,6 +9,9 @@ export PYENV_ROOT="$HOME/.pyenv"
 unset PYENV_VERSION VIRTUAL_ENV
 export HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
 
+# Homebrew is installed but not on PATH on the Ubuntu runners.
+command -v brew >/dev/null || eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+
 note() { echo "$*"; echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
 
 mkdir -p "$PYENV_ROOT"
@@ -68,7 +71,8 @@ if [ "$scenario" = real ]; then
   attempt "bin/python removed by hand"
 fi
 
-# Same again with no other python on PATH.
+# Same again with no other python on PATH (macOS only: on Ubuntu this would drop /usr/bin).
+[ "$(uname)" = Darwin ] || exit 0
 clean=
 IFS=: read -r -a dirs <<< "$PATH"
 for d in "${dirs[@]}"; do
