@@ -1,0 +1,42 @@
+name: compare RustPython generators (temporary, fork only)
+on:
+  push:
+    branches: [ci-check/rustpython-generator]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: pyenv/pyenv
+          ref: 9ec1aa2f1cadb31aca07e25b76b14275061efb6a
+          path: master
+          persist-credentials: false
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: sqa2022/pyenv
+          ref: 3baa3be3206adcefb32dd1bae8144b40080da716
+          path: pr
+          persist-credentials: false
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/with"
+          "$RUNNER_TEMP/with/bin/python" -m pip install --quiet requests
+          python3 -m venv --without-pip "$RUNNER_TEMP/without"
+      - name: Their own tests
+        run: |
+          "$RUNNER_TEMP/with/bin/python" -m unittest -v test_add_rustpython
+        working-directory: pr/plugins/python-build/scripts
+      - name: Same inputs, both versions
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          "$RUNNER_TEMP/with/bin/python" ci/.github/compare.py master pr "$RUNNER_TEMP/without/bin/python"
