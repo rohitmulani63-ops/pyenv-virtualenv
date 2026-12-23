@@ -1,0 +1,156 @@
+name: cpython configure vars check (temporary, fork only)
+on:
+  push:
+    branches:
+      - 'ci-check/cpython-vars-3-*'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.ref_name == 'ci-check/cpython-vars-3-pass'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - if: runner.os == 'macOS' && runner.arch != 'X64'
+        run: HOMEBREW_NO_INSTALL_UPGRADE=1 brew install coreutils fish parallel
+      - if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: HOMEBREW_NO_INSTALL_UPGRADE=1 brew install parallel
+      - run: make test
+      - if: runner.os == 'Linux'
+        run: git diff --check HEAD~2 HEAD~1
+
+  tests_bash_3_2:
+    if: github.ref_name == 'ci-check/cpython-vars-3-pass'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: make test-python-build-docker-3.2.57
+
+  # Build the same version with and without the change, in the same directories,
+  # and compare everything that sysconfig reports.
+  real_build:
+    if: github.ref_name == 'ci-check/cpython-vars-3-pass'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, version: "3.14"}
+          - {os: macos-15, version: "3.14"}
+          - {os: ubuntu-24.04, version: "2.7.18"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - if: runner.os == 'macOS'
+        run: HOMEBREW_NO_INSTALL_UPGRADE=1 brew install openssl readline sqlite3 xz tcl-tk@8 libb2 zstd gdbm
+      - if: runner.os == 'Linux'
+        run: ./bin/pyenv install-prerequisites --all
+      - shell: bash
+        run: |
+          set -euo pipefail
+          export PYENV_ROOT="$GITHUB_WORKSPACE"
+          export PYENV_BUILD_ROOT="$RUNNER_TEMP/sources"
+          export PYTHON_CFLAGS="-DPYENV_CHECK=1"
+          v="$(./bin/pyenv latest -k "$VERSION")"
+          build() {
+            local name="$1"
+            export TMPDIR="$RUNNER_TEMP/tmp-$name"
+            mkdir -p "$TMPDIR" "$PYENV_BUILD_ROOT"
+            ./bin/pyenv install -k "$v"
+            echo "--- $name: build log"
+            grep '^python-build: running: ' "$TMPDIR"/python-build.*.log
+            echo "--- $name: config.log"
+            find "$PYENV_BUILD_ROOT" -name config.log -path "*Python-$v/config.log" -exec grep -m1 -F '$ ./configure' {} \;
+            "versions/$v/bin/python" -c 'import sysconfig
+          for k, x in sorted(sysconfig.get_config_vars().items()): print("%s = %s" % (k, x))' > "$RUNNER_TEMP/$name.txt"
+            "versions/$v/bin/python" -c 'import ssl, zlib, sqlite3, ctypes, readline, sys; print(sys.version)'
+            case "$v" in 3.*) "versions/$v/bin/python" -c 'import tkinter; print("tkinter", tkinter.TkVersion)' ;; esac
+            rm -rf "versions/$v" "$PYENV_BUILD_ROOT"
+          }
+          build with
+          git checkout HEAD~2 -- plugins/python-build/bin/python-build
+          build without
+          wc -l "$RUNNER_TEMP/with.txt" "$RUNNER_TEMP/without.txt"
+          echo "--- sysconfig without -> with"
+          diff "$RUNNER_TEMP/without.txt" "$RUNNER_TEMP/with.txt" && echo "no difference" || true
+
+  # Autoconf 2.13 configure: refuses VAR=value arguments, so it must not get them.
+  python_2_2:
+    if: github.ref_name == 'ci-check/cpython-vars-3-pass'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: ./bin/pyenv install-prerequisites --all
+      - shell: bash
+        run: |
+          set -uo pipefail
+          export PYENV_ROOT="$GITHUB_WORKSPACE"
+          export PYENV_BUILD_ROOT="$RUNNER_TEMP/sources"
+          export TMPDIR="$RUNNER_TEMP/tmp"
+          mkdir -p "$TMPDIR" "$PYENV_BUILD_ROOT"
+          ./bin/pyenv install -k 2.2.3 && rc=0 || rc=$?
+          echo "install exit status: $rc (the compile itself may fail on a current system)"
+          grep '^python-build: running: ' "$TMPDIR"/python-build.*.log
+          grep -F 'creating Makefile' "$TMPDIR"/python-build.*.log || exit 1
+          src="$(find "$PYENV_BUILD_ROOT" "$TMPDIR" -type d -name Python-2.2.3 | head -n1)"
+          cd "$src"
+          { ./configure CC=cc CFLAGS=-O2 2>&1 || true; } | grep -F 'can only configure for one host'
+
+  # Each job breaks one part of the change; exactly the matching tests must fail.
+  mustfail:
+    if: github.ref_name == 'ci-check/cpython-vars-3-mustfail'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: control, no edit, must pass
+            edit: ''
+          - name: environment-only
+            edit: 's/-z "\$PYTHON_CONFIGURE" && "\$package_name"/-n "" \&\& "\$package_name"/'
+          - name: no-python-2.2-guard
+            edit: 's/ && "\$package_name" != Python-2\.\[12\]\.\* \]\]/ ]]/'
+          - name: no-custom-configure-guard
+            edit: 's/-z "\$PYTHON_CONFIGURE" && "\$package_name"/"\$package_name"/'
+          - name: all-packages
+            edit: 's/"\$package_var_name" = "PYTHON" && -z/-z/'
+          - name: keep-in-environment
+            edit: 's/^          unset "\$var"\n//m'
+          - name: after-the-options
+            edit: 's/^      \$\{configure_vars\[\@\][^\n]*\\\n//m; s/(\$\{pkg_configure_opts\[\@\]\}"\}) \|\| return 1/$1 \${configure_vars[\@]+"\${configure_vars[\@]}"} || return 1/'
+          - name: console-shows-variables
+            edit: 's/^      CC=\* \| CFLAGS=\* [^\n]*\n//m'
+    name: mustfail ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - env:
+          EDIT: ${{ matrix.edit }}
+        run: |
+          perl -0pi -e "$EDIT" plugins/python-build/bin/python-build
+          if git diff --exit-code; then echo "the edit did not apply"; fi
+      - run: bash -O extglob -n plugins/python-build/bin/python-build
+      - run: make test-python-build
