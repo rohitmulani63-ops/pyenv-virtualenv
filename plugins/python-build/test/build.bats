@@ -42,8 +42,16 @@ tarball() {
     done
   fi
 
+  # Like Autoconf's `configure`, take VAR=value arguments as variables.
   executable "$configure" <<OUT
 #!$BASH
+for arg; do
+  shift
+  case "\$arg" in
+  [A-Z]*=*) export "\$arg" ;;
+  *) set -- "\$@" "\$arg" ;;
+  esac
+done
 echo "$name: CFLAGS=\\"\$CFLAGS\\" CPPFLAGS=\\"\$CPPFLAGS\\" LDFLAGS=\\"\$LDFLAGS\\" PKG_CONFIG_PATH=\\"\$PKG_CONFIG_PATH\\"" >> build.log
 echo "$name:" "\$@" \${PYTHONOPT:+PYTHONOPT=\$PYTHONOPT} >> build.log
 ${extra_vars:+echo $name: $extra_vars >>build.log}
@@ -186,11 +194,12 @@ OUT
   assert_output_contains "CFLAGS=yaml_cflag1\\ yaml_cflag2 "
   assert_output_contains "CPPFLAGS=-I${BATS_TEST_TMPDIR}/install/include "
 
-  # Python: no package flags of its own, so no CFLAGS
-  run grep -F "./configure --prefix=$INSTALL_ROOT --enable-shared --libdir=$INSTALL_ROOT/lib configure_opt1" <<<"$log"
+  # Python: the variables are arguments of configure and not repeated before it;
+  # no package flags of its own, so no CFLAGS
+  run grep -F -- " --enable-shared --libdir=$INSTALL_ROOT/lib configure_opt1" <<<"$log"
   assert_success
-  assert_output_contains "CC=cc "
-  refute grep -qF "CFLAGS=" <<<"$output"
+  assert_output_contains "python-build: running: ./configure --prefix=$INSTALL_ROOT CC=cc CPPFLAGS=-I${BATS_TEST_TMPDIR}/install/include LDFLAGS="
+  refute grep -qF " CFLAGS=" <<<"$output"
 
   run grep -F " make -j 2" <<<"$log"
   assert_success
@@ -201,6 +210,8 @@ OUT
 @test "configure and make commands are printed to the console without the build variables" {
   export TMPDIR="$BATS_TEST_TMPDIR"
   export YAML_CFLAGS="yaml_cflag1 yaml_cflag2"
+  export PYTHON_CFLAGS="-O1"
+  export PKG_CONFIG_PATH="/pc"
   export CONFIGURE_OPTS="configure_opt1"
 
   cached_tarball "yaml-0.1.6"
@@ -1086,8 +1097,8 @@ DEF
   unstub make
 
   assert_build_log <<OUT
-Python-3.6.2: CFLAGS="" CPPFLAGS="-I${BATS_TEST_TMPDIR}/install/include" LDFLAGS="-L${BATS_TEST_TMPDIR}/install/lib -Wl,-rpath,${BATS_TEST_TMPDIR}/install/lib" PKG_CONFIG_PATH=""
-Python-3.6.2: --prefix=$INSTALL_ROOT --enable-shared --libdir=$INSTALL_ROOT/lib CPPFLAGS=-I$readline_libdir/include LDFLAGS=-L$readline_libdir/lib
+Python-3.6.2: CFLAGS="" CPPFLAGS="-I$readline_libdir/include" LDFLAGS="-L$readline_libdir/lib" PKG_CONFIG_PATH=""
+Python-3.6.2: --prefix=$INSTALL_ROOT --enable-shared --libdir=$INSTALL_ROOT/lib
 make -j 2
 make install
 OUT
@@ -1743,6 +1754,66 @@ make install
 OUT
 }
 
+# Run build_package_standard_build with a `configure` that shows its arguments
+# and the variables in its environment.
+assert_configure_vars() {
+  local package_name="$1" expected="$2"
+  local pkg_dir="$BATS_TEST_TMPDIR/pkg"
+  executable "$pkg_dir/configure" <<OUT
+#!$BASH
+printf 'arg: %s\n' "\$@"
+echo "env: CC=\$CC CFLAGS=\$CFLAGS PKG_CONFIG_PATH=\$PKG_CONFIG_PATH"
+OUT
+
+  stub uname '-s : echo Linux'
+  stub "$MAKE" 'echo "make: CC=$CC CFLAGS=$CFLAGS PKG_CONFIG_PATH=$PKG_CONFIG_PATH"'
+
+  export CFLAGS="-O1 -g"
+  export PKG_CONFIG_PATH="/my path/pkgconfig"
+  run_inline_definition <<DEF
+exec 4<&1
+cd "$pkg_dir"
+unset CPPFLAGS LDFLAGS LIBS
+build_package_standard_build $package_name
+DEF
+  assert_success
+
+  unstub uname
+  unstub make
+
+  run grep -E '^(arg|env|make): ' <<<"$output"
+  assert_output "$expected"
+}
+
+@test "CPython's configure gets the build variables as arguments" {
+  export PYTHON_CFLAGS="-DX"
+  assert_configure_vars Python-3.12.0 "arg: --prefix=$INSTALL_ROOT
+arg: CC=cc
+arg: CFLAGS=-O1 -g -DX
+arg: PKG_CONFIG_PATH=/my path/pkgconfig
+arg: --enable-shared
+arg: --libdir=$INSTALL_ROOT/lib
+env: CC= CFLAGS= PKG_CONFIG_PATH=
+make: CC=cc CFLAGS=-O1 -g PKG_CONFIG_PATH=/my path/pkgconfig"
+}
+
+@test "configure of Python 2.2 gets the build variables from the environment" {
+  assert_configure_vars Python-2.2.3 "arg: --prefix=$INSTALL_ROOT
+arg: --enable-shared
+arg: --libdir=$INSTALL_ROOT/lib
+env: CC=cc CFLAGS=-O1 -g PKG_CONFIG_PATH=/my path/pkgconfig
+make: CC=cc CFLAGS=-O1 -g PKG_CONFIG_PATH=/my path/pkgconfig"
+}
+
+@test "custom PYTHON_CONFIGURE gets the build variables from the environment" {
+  export PYTHON_CONFIGURE="$BASH ./configure"
+  assert_configure_vars Python-3.12.0 "arg: --prefix=$INSTALL_ROOT
+arg: --enable-shared
+arg: --libdir=$INSTALL_ROOT/lib
+env: CC=cc CFLAGS=-O1 -g PKG_CONFIG_PATH=/my path/pkgconfig
+make: CC=cc CFLAGS=-O1 -g PKG_CONFIG_PATH=/my path/pkgconfig"
+}
+
 @test "copy strategy forces overwrite" {
   export PYTHON_BUILD_CACHE_PATH="$FIXTURE_ROOT"
 
@@ -1956,8 +2027,12 @@ DEF
   run cat "$args_log"
   assert_success
   assert_output <<OUT
-CONFIGURE(6)
+CONFIGURE(10)
   [--prefix=$INSTALL_ROOT]
+  [CC=cc]
+  [CPPFLAGS=-I$INSTALL_ROOT/include]
+  [LDFLAGS=-L$INSTALL_ROOT/lib -Wl,-rpath,$INSTALL_ROOT/lib]
+  [LIBS=-L$INSTALL_ROOT/lib -Wl,-rpath,$INSTALL_ROOT/lib]
   [--enable-shared]
   [--libdir=$INSTALL_ROOT/lib]
   [--with-tcltk-includes=-I/my path/include]
@@ -2054,6 +2129,9 @@ DEF
   # $CFLAGS/$CPPFLAGS/$LDFLAGS/$LIBS: parameter expansion does not strip literal quotes.
   executable "$pkg_dir/configure" <<OUT
 #!$BASH
+for arg; do
+  case "\$arg" in [A-Z]*=*) export "\$arg" ;; esac
+done
 ac_link='printf "[%s]\\n" \$CPPFLAGS \$LDFLAGS \$LIBS'
 eval "\$ac_link" > "$args_log"
 OUT

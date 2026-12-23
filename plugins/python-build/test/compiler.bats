@@ -130,7 +130,7 @@ DEF
   cat > ./configure <<CON
 #!${BASH}
 echo ./configure "\$@"
-echo CC=\$CC
+echo CC=\${CC-no}
 echo CFLAGS=\${CFLAGS-no}
 CON
   chmod +x ./configure
@@ -140,17 +140,17 @@ exec 4<&1
 build_package_standard python
 DEF
   assert_success
-  local flags="CPPFLAGS=-I${BATS_TEST_TMPDIR}/install/include LDFLAGS=-L${BATS_TEST_TMPDIR}/install/lib\ -Wl\,-rpath\,${BATS_TEST_TMPDIR}/install/lib LIBS=-L${BATS_TEST_TMPDIR}/install/lib\ -Wl\,-rpath\,${BATS_TEST_TMPDIR}/install/lib MACOSX_DEPLOYMENT_TARGET=10.10"
+  local flags="CPPFLAGS=-I${BATS_TEST_TMPDIR}/install/include LDFLAGS=-L${BATS_TEST_TMPDIR}/install/lib\ -Wl\,-rpath\,${BATS_TEST_TMPDIR}/install/lib LIBS=-L${BATS_TEST_TMPDIR}/install/lib\ -Wl\,-rpath\,${BATS_TEST_TMPDIR}/install/lib"
   assert_output <<OUT
-python-build: running: CC=clang $flags ./configure --prefix=$INSTALL_ROOT --enable-shared --libdir=${BATS_TEST_TMPDIR}/install/lib
+python-build: running: MACOSX_DEPLOYMENT_TARGET=10.10 ./configure --prefix=$INSTALL_ROOT CC=clang $flags --enable-shared --libdir=${BATS_TEST_TMPDIR}/install/lib
 => ./configure --prefix=$INSTALL_ROOT --enable-shared --libdir=${BATS_TEST_TMPDIR}/install/lib
-./configure --prefix=$INSTALL_ROOT --enable-shared --libdir=${BATS_TEST_TMPDIR}/install/lib
-CC=clang
+./configure --prefix=$INSTALL_ROOT CC=clang ${flags//\\/} --enable-shared --libdir=${BATS_TEST_TMPDIR}/install/lib
+CC=no
 CFLAGS=no
-python-build: running: $flags make -j 2
+python-build: running: $flags MACOSX_DEPLOYMENT_TARGET=10.10 make -j 2
 => make -j 2
 make -j 2
-python-build: running: $flags make install
+python-build: running: $flags MACOSX_DEPLOYMENT_TARGET=10.10 make install
 => make install
 make install
 OUT

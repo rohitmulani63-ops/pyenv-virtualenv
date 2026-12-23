@@ -1273,10 +1273,11 @@ build_package_warn_unsupported() {
 # Write a command to stdout (the build log) together with the build-related
 # environment variables that are set, so the line can be copy-pasted and rerun
 # by hand from the build directory. Unless in verbose mode (where the log is
-# already shown), also print the command without the variables to the console.
-# Then run the command.
+# already shown), also print the command to the console, without the variables
+# and without any CC, CFLAGS, CPPFLAGS, LDFLAGS, LIBS or PKG_CONFIG_PATH
+# arguments. Then run the command.
 log_and_run() {
-  local var vars="" cmd
+  local var vars="" arg cmd
   for var in CC CFLAGS CPPFLAGS LDFLAGS LIBS PKG_CONFIG_PATH \
     MACOSX_DEPLOYMENT_TARGET KERNEL_BITS TCLTK_CFLAGS TCLTK_LIBS; do
     if [ -n "${!var}" ]; then
@@ -1287,7 +1288,14 @@ log_and_run() {
   cmd="${cmd% }"
   echo "python-build: running: ${vars}${cmd}"
   if [ -z "$VERBOSE" ]; then
-    echo "=> ${cmd}" >&3
+    cmd=""
+    for arg in "$@"; do
+      case "$arg" in
+      CC=* | CFLAGS=* | CPPFLAGS=* | LDFLAGS=* | LIBS=* | PKG_CONFIG_PATH=* ) ;;
+      * ) cmd="$cmd $(printf '%q' "$arg")" ;;
+      esac
+    done
+    echo "=>$cmd" >&3
   fi
   "$@"
 }
@@ -1355,7 +1363,9 @@ build_package_standard_build() {
     use_free_threading || true
   fi
 
+  local var
   local -a configure_cmd=()
+  local -a configure_vars=()
   local -a configure_opts=()
   local -a pkg_configure_opts=()
   local -a make_opts=()
@@ -1386,7 +1396,20 @@ build_package_standard_build() {
     if [ -z "$CC" ] && is_mac -ge 1010; then
       export CC=clang
     fi
+    # Pass the variables to CPython's `configure` as arguments. They come before
+    # the other options, so that CFLAGS=... in PYTHON_CONFIGURE_OPTS overrides them.
+    # `configure` of Python 2.1 and 2.2 (Autoconf 2.13) doesn't accept such
+    # arguments, and a custom PYTHON_CONFIGURE may not, either.
+    if [[ "$package_var_name" = "PYTHON" && -z "$PYTHON_CONFIGURE" && "$package_name" != Python-2.[12].* ]]; then
+      for var in CC CFLAGS CPPFLAGS LDFLAGS LIBS PKG_CONFIG_PATH; do
+        if [ -n "${!var}" ]; then
+          configure_vars[${#configure_vars[@]}]="$var=${!var}"
+          unset "$var"
+        fi
+      done
+    fi
     log_and_run "${configure_cmd[@]}" --prefix="${!PACKAGE_PREFIX_PATH:-$PREFIX_PATH}" \
+      ${configure_vars[@]+"${configure_vars[@]}"} \
       "${!PACKAGE_CONFIGURE_OPTS_ARRAY}" \
       ${configure_opts[@]+"${configure_opts[@]}"} \
       ${pkg_configure_opts[@]+"${pkg_configure_opts[@]}"} || return 1

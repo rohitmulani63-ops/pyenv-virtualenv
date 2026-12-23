@@ -34,8 +34,16 @@ tarball() {
   local configure="$path/configure"
   shift 1
 
+  # Like Autoconf's `configure`, take VAR=value arguments as variables.
   executable "$configure" <<OUT
 #!$BASH
+for arg; do
+  shift
+  case "\$arg" in
+  [A-Z]*=*) export "\$arg" ;;
+  *) set -- "\$@" "\$arg" ;;
+  esac
+done
 echo "$name: CPPFLAGS=\\"\$CPPFLAGS\\" LDFLAGS=\\"\$LDFLAGS\\"" >> build.log
 echo "$name: \$@" \${PYTHONOPT:+PYTHONOPT=\$PYTHONOPT} >> build.log
 OUT
