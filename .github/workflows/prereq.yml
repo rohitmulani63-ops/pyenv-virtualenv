@@ -1,0 +1,63 @@
+name: install-prerequisites check
+on:
+  push:
+    branches: ['ci-check/prereq-*']
+permissions:
+  contents: read
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: git clone --quiet https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 "$RUNNER_TEMP/bats"
+      - run: '"$RUNNER_TEMP/bats/bin/bats" --tap plugins/python-build/test/install-prerequisites.bats'
+  fedora:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['fedora:44', 'fedora:45']
+        python: ['3.10', '3.14', '3.15']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker run --rm -v "$PWD:/pyenv" ${{ matrix.image }} bash /pyenv/.github/prereq-check.sh ${{ matrix.python }}
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: brew list --versions
+      - run: bash .github/prereq-check.sh 3.15
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash .github/prereq-check.sh 3.14
+  other_dnf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker pull --quiet almalinux:9
+      - run: |
+          out=$(docker run --rm -v "$PWD:/pyenv" -e PYENV_ROOT=/pyenv almalinux:9 /pyenv/bin/pyenv install-prerequisites 2>&1) && rc=0 || rc=$?
+          echo "exit $rc: $out"
+          test "$rc" -eq 1
+          test "$out" = "pyenv: installing build prerequisites is not supported on this system"
