@@ -1,0 +1,15 @@
+name: install-prerequisites check, OpenSSL 4 already installed
+on:
+  push:
+    branches: ['ci-check/prereq-*']
+permissions:
+  contents: read
+jobs:
+  conflict:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker run --rm -v "$PWD:/pyenv" fedora:45 bash /pyenv/.github/conflict-check.sh
