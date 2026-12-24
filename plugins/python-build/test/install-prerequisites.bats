@@ -15,6 +15,10 @@ liblzma-dev libzstd-dev"
 sqlite sqlite-devel tk8-devel libffi-devel xz-devel libuuid-devel gdbm-libs \
 libnsl2 libzstd-devel"
   optional_fedora="gdbm-devel mpdecimal-devel"
+
+  prerequisites_homebrew="openssl@3 openssl readline sqlite3 xz tcl-tk@8 libb2 \
+zstd zlib pkgconfig"
+  optional_homebrew="gdbm mpdecimal"
 }
 
 stub_detect_platform() {
@@ -150,10 +154,37 @@ echo 'detect_platform() {
   unstub dnf
 }
 
+@test "installs with Homebrew in MacOS" {
+  stub uname '-s : echo Darwin'
+  stub brew "install ${prerequisites_homebrew} : test \"\$HOMEBREW_NO_INSTALL_UPGRADE\" = 1"
+
+  PATH="$(path_without apt-get dnf)" run pyenv-install-prerequisites
+
+  assert_success
+  unstub brew
+  unstub uname
+}
+
+@test "installs optional prerequisites with --all in MacOS" {
+  stub uname '-s : echo Darwin'
+  stub brew "install ${prerequisites_homebrew} ${optional_homebrew} : true"
+
+  PATH="$(path_without apt-get dnf)" run pyenv-install-prerequisites --all
+
+  assert_success
+  unstub brew
+  unstub uname
+}
+
 @test "fails when no supported package manager is available" {
+  stub uname '-s : echo Linux'
+  stub brew
+
   PATH="$(path_without apt-get dnf)" run pyenv-install-prerequisites
 
   assert_failure "pyenv: installing build prerequisites is not supported on this system"
+  unstub brew
+  unstub uname
 }
 
 @test "fails when sudo is unavailable for an unprivileged user" {
