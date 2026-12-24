@@ -1,0 +1,35 @@
+name: install-prerequisites check, Homebrew on Intel
+on:
+  push:
+    branches: ['ci-check/prereq-9']
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: HOMEBREW_NO_INSTALL_UPGRADE=1 brew install parallel
+      - run: bash --version
+      - run: make test
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15-intel, python: '3.10', all: ''}
+          - {os: macos-15-intel, python: '3.14', all: '--all'}
+          - {os: macos-26-intel, python: '3.14', all: '--all'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: brew list --versions
+      - run: bash .github/prereq-check.sh ${{ matrix.python }} ${{ matrix.all }}
+      - if: always()
+        run: brew list --versions
