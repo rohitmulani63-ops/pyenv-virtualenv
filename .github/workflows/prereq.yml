@@ -1,0 +1,97 @@
+name: install-prerequisites check, Fedora
+on:
+  push:
+    branches: ['ci-check/prereq-7']
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: runner.os == 'macOS'
+        run: HOMEBREW_NO_INSTALL_UPGRADE=1 brew install coreutils fish parallel
+      - run: bash --version
+      - run: make test
+  suite_docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: make test-docker
+  whitespace:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: make check-whitespace
+  must_fail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - run: git clone --quiet https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 "$RUNNER_TEMP/bats"
+      - run: |
+          BASE=HEAD~2 BATS="$RUNNER_TEMP/bats/bin/bats" bash .github/must-fail.sh \
+            "installs with dnf in Fedora" \
+            "installs OpenSSL 3 and optional prerequisites with --all in Fedora 45"
+  fedora:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['fedora:44', 'fedora:45']
+        python: ['3.10', '3.12', '3.14', '3.15']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker run --rm -v "$PWD:/pyenv" ${{ matrix.image }} bash /pyenv/.github/prereq-check.sh ${{ matrix.python }} --all
+  fedora_user:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['fedora:44', 'fedora:45']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker run --rm -v "$PWD:/pyenv" ${{ matrix.image }} bash /pyenv/.github/as-user.sh 3.14
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash .github/prereq-check.sh 3.14 --all
+  other_dnf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker pull --quiet almalinux:9
+      - run: |
+          out=$(docker run --rm -v "$PWD:/pyenv" -e PYENV_ROOT=/pyenv almalinux:9 /pyenv/bin/pyenv install-prerequisites 2>&1) && rc=0 || rc=$?
+          echo "exit $rc: $out"
+          test "$rc" -eq 1
+          test "$out" = "pyenv: installing build prerequisites is not supported on this system"
