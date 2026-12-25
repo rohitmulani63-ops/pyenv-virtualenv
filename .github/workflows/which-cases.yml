@@ -1,0 +1,85 @@
+name: which hook conditions (temporary, fork only)
+
+on:
+  push:
+    branches: ['ci-check/**']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cases:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Real pyenv, small made-up versions
+        run: |
+          export PYENV_ROOT="$HOME/.pyenv-check"
+          git clone -q --depth 1 https://github.com/pyenv/pyenv.git "$PYENV_ROOT"
+          git -C "$PYENV_ROOT" log -1 --format='pyenv %H %cs'
+          cp -R "$GITHUB_WORKSPACE" "$PYENV_ROOT/plugins/pyenv-virtualenv"
+          V="$PYENV_ROOT/versions"
+          exe() { mkdir -p "${1%/*}"; printf '#!/bin/sh\necho "$0"\n' > "$1"; chmod +x "$1"; }
+          exe "$V/3.13.1/bin/python"; exe "$V/3.13.1/bin/python3.13-config"
+          exe "$V/3.12.1/bin/python"
+          for env in bare bare2 has dir; do
+            exe "$V/$env/bin/python"; exe "$V/$env/bin/activate"
+            printf 'home = %s\nversion = 3.13.1\n' "$V/3.13.1/bin" > "$V/$env/pyvenv.cfg"
+          done
+          exe "$V/has/bin/python3.13-config"
+          mkdir "$V/dir/bin/python3.13-config"
+          # a probe that runs before the plugin's hooks and shows what they are given
+          mkdir -p "$HOME/probe/which" "$HOME/noexec"
+          echo 'echo "probe=[${PYENV_COMMAND_PATH}]" >&2' > "$HOME/probe/which/probe.bash"
+          echo 'not executable' > "$HOME/noexec/python3.13-config"
+          echo "PYENV_ROOT=$PYENV_ROOT" >> "$GITHUB_ENV"
+      - name: Every case with every condition
+        run: |
+          export PATH="$PYENV_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          export PYENV_HOOK_PATH="$HOME/probe"
+          echo "bash $BASH_VERSION, $(/usr/bin/env bash --version | head -1)"
+          command -v python3.13-config && echo "NOTE: the system has its own python3.13-config"
+          hook="$PYENV_ROOT/plugins/pyenv-virtualenv/etc/pyenv.d/which/python-config.bash"
+          ours="$HOME/ours.bash"; cp "$hook" "$ours"
+          grep -n 'if \[ ! -x "${PYENV_COMMAND_PATH}" \]' "$ours"
+          short() { sed "s|$PYENV_ROOT/versions|V|g; s|$HOME|~|g"; }
+          run_case() { # <label> <versions> <extra PATH> <args...>
+            local label="$1" versions="$2" extra="$3" out rc=0 probe; shift 3
+            out="$(PATH="$extra$PATH" PYENV_VERSION="$versions" pyenv which python3.13-config --skip-advice "$@" 2>"$HOME/err")" || rc=$?
+            probe="$(sed -n 's/^probe=//p' "$HOME/err" | tail -1 | short)"
+            echo "$cond | $label | hook gets $probe | status $rc | $(echo "$out" | short) | $(grep -v '^probe=' "$HOME/err" | head -1 | short)"
+          }
+          for cond in master ours z xf; do
+            case "$cond" in
+              master) git -C "$GITHUB_WORKSPACE" show 9f25f63e6f6fad34c4b67c7ef3bf6924f4560e30:etc/pyenv.d/which/python-config.bash > "$hook" ;;
+              ours) cp "$ours" "$hook" ;;
+              z) sed 's/if \[ ! -x "${PYENV_COMMAND_PATH}" \]/if [ -z "${PYENV_COMMAND_PATH}" ]/' "$ours" > "$hook" ;;
+              xf) sed 's/if \[ ! -x "${PYENV_COMMAND_PATH}" \]/if { [ ! -x "${PYENV_COMMAND_PATH}" ] || [ ! -f "${PYENV_COMMAND_PATH}" ]; }/' "$ours" > "$hook" ;;
+            esac
+            echo "=== $cond: $(grep -m1 '^if ' "$hook")"
+            for ns in "" --nosystem; do
+              run_case "env ${ns}" bare "" $ns
+              run_case "env has its own copy ${ns}" has "" $ns
+              run_case "env:missing ${ns}" bare:9.9.9 "" $ns
+              run_case "missing:env ${ns}" 9.9.9:bare "" $ns
+              run_case "missing only ${ns}" 9.9.9 "" $ns
+              run_case "env:3.12.1 ${ns}" bare:3.12.1 "" $ns
+              run_case "3.12.1:env ${ns}" 3.12.1:bare "" $ns
+              run_case "env:env2 ${ns}" bare:bare2 "" $ns
+              run_case "env:3.13.1 ${ns}" bare:3.13.1 "" $ns
+              run_case "directory of that name in env ${ns}" dir "" $ns
+              run_case "non-executable file on system PATH ${ns}" bare "$HOME/noexec:" $ns
+            done
+          done
