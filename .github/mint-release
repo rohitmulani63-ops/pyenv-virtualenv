@@ -1,0 +1,3 @@
+ID=linuxmint
+VERSION_ID="22.2"
+ID_LIKE="ubuntu debian"
