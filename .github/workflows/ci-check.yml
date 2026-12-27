@@ -1,0 +1,165 @@
+name: ci-check
+
+on:
+  push:
+    branches: ['ci-check/conda-spec-1']
+
+permissions:
+  contents: read
+
+env:
+  PYENV_SHA: 6b667d719a63dc382bb50d9dddfb7fba1131013f
+  OLD_SHA: 966b74de2591ec248502293af4f238cd6d4f9ac3
+
+jobs:
+  bats:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - run: git clone -q https://github.com/bats-core/bats-core.git --depth=1 -b v1.10.0 "$RUNNER_TEMP/bats"
+      - name: all tests with the new code
+        run: |
+          bash --version | head -1
+          "$RUNNER_TEMP/bats/bin/bats" --tap test
+      - name: conda tests with the old code, exactly the changed and the new one must fail
+        run: |
+          set +e
+          git checkout -q "$OLD_SHA" -- bin/pyenv-virtualenv || exit 1
+          "$RUNNER_TEMP/bats/bin/bats" --tap test/conda.bats | tee "$RUNNER_TEMP/old.txt"
+          grep '^not ok' "$RUNNER_TEMP/old.txt"
+          [ "$(grep -c '^not ok' "$RUNNER_TEMP/old.txt")" = 2 ] && [ "$(grep '^not ok' "$RUNNER_TEMP/old.txt" | grep -c -e 'by conda create$' -e 'with --clone$')" = 2 ]
+
+  conda:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        conda: [miniforge3-26.11.0-0, miniforge3-26.3.2-3, miniforge3-26.1.1-3, miniforge3-24.11.3-2, miniforge3-4.9.2]
+        include:
+          - os: macos-15
+            conda: miniforge3-26.11.0-0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+          path: new
+      - name: old and new code with a real conda
+        env:
+          VERSION: ${{ matrix.conda }}
+        run: |
+          # GitHub runs this with -e; failures are handled one by one here
+          set +e -u
+          failed=0
+          bad() { echo "UNEXPECTED: $*"; failed=1; }
+
+          unset CONDA
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          cd "$HOME" || exit 1
+          export PYENV_ROOT="$HOME/.pyenv"
+          git init -q "$PYENV_ROOT"
+          git -C "$PYENV_ROOT" fetch -q --depth 1 https://github.com/pyenv/pyenv.git "$PYENV_SHA"
+          git -C "$PYENV_ROOT" checkout -q FETCH_HEAD
+          [ "$(git -C "$PYENV_ROOT" rev-parse HEAD)" = "$PYENV_SHA" ] || { bad "no pyenv"; exit 1; }
+          export PATH="$PYENV_ROOT/bin:$PATH"
+
+          git -C "$GITHUB_WORKSPACE/new" worktree add -q --detach "$GITHUB_WORKSPACE/old" "$OLD_SHA" || { bad "no old code"; exit 1; }
+          diff -r "$GITHUB_WORKSPACE/old/bin" "$GITHUB_WORKSPACE/new/bin"
+          use() { ln -sfn "$GITHUB_WORKSPACE/$1" "$PYENV_ROOT/plugins/pyenv-virtualenv"; }
+
+          pyenv install "$VERSION" > "$RUNNER_TEMP/i.log" 2>&1 || { tail -30 "$RUNNER_TEMP/i.log"; exit 1; }
+          root="$PYENV_ROOT/versions/$VERSION"
+          conda="$root/bin/conda"
+          "$conda" --version
+          base="$("$root/bin/python" -c 'import sys; print(sys.version)')"
+          spec() { "$conda" list "$@" python --full-name --export 2>/dev/null | grep '^python='; }
+          base_spec="$(spec)"
+          echo "base python: $base, $base_spec"
+          "$conda" list python --full-name --export
+
+          # code, name, further arguments
+          create() {
+            local code="$1" name="$2"; shift 2
+            use "$code"
+            pyenv virtualenv "$@" "$VERSION" "$name" < /dev/null > "$RUNNER_TEMP/out.log" 2>&1
+            exit_code=$?
+            python=none; same=no; pip=no
+            if [ -x "$root/envs/$name/bin/python" ]; then
+              python="$("$root/envs/$name/bin/python" -c 'import sys; print(sys.version)')"
+              [ "$python" = "$base" ] && [ "$(spec -n "$name")" = "$base_spec" ] && same=yes
+              "$root/envs/$name/bin/python" -m pip --version > /dev/null 2>&1 && pip=yes
+            fi
+            link=no; [ -L "$PYENV_ROOT/versions/$name" ] && link=yes
+            echo "RESULT $VERSION $RUNNER_OS: $code code, $name $*: exit $exit_code, same python and build as base: $same, pip: $pip, link: $link, python: ${python%%|*}"
+            [ "$exit_code" = 0 ] || tail -15 "$RUNNER_TEMP/out.log" | sed 's/^/   | /'
+          }
+
+          echo "== a new environment"
+          create old one
+          case "$VERSION" in
+            miniforge3-26.11.*|miniforge3-26.3.*) [ "$exit_code $same" = "1 no" ] || bad "the old code did not fail" ;;
+            *) [ "$exit_code $same" = "0 yes" ] || bad "the old code did not work" ;;
+          esac
+          create new my-env
+          [ "$exit_code $same $pip $link" = "0 yes yes yes" ] || bad "new code, new environment"
+
+          echo "== an existing environment with -f"
+          create new my-env -f
+          [ "$exit_code $same" = "0 yes" ] || bad "new code, existing environment"
+
+          echo "== another python with -p"
+          create old three -p python3.11
+          a="$exit_code $python"
+          create new four -p python3.11
+          [ "$a" = "$exit_code $python" ] || bad "-p differs"
+          grep -h 'environment location\|- python' "$RUNNER_TEMP/out.log"
+
+          echo "== further options for conda: --clone and an own --file; what worked before must work now"
+          for option in "--clone=my-env" "--file=$HOME/own.txt"; do
+            echo "six" > "$HOME/own.txt"
+            n=$((${n:-0} + 1))
+            create old "opt-old-$n" "$option"
+            before="$exit_code $same"; six=no
+            "$root/envs/opt-old-$n/bin/python" -c 'import six' 2>/dev/null && six=yes
+            create new "opt-new-$n" "$option"
+            now="$exit_code $same"; new_six=no
+            "$root/envs/opt-new-$n/bin/python" -c 'import six' 2>/dev/null && new_six=yes
+            echo "RESULT $VERSION $RUNNER_OS: $option, old: $before, six: $six, new: $now, six: $new_six"
+            [ "$now" = "0 yes" ] || bad "new code, $option"
+            case "$option" in --file=*) [ "$new_six" = yes ] || bad "own file was not used" ;; esac
+          done
+
+          echo "== a failing conda list: the new code must end like the old one"
+          for code in old new; do
+            "$conda" create --yes --offline --name "copy-$code" --clone my-env > "$RUNNER_TEMP/c.log" 2>&1 || { tail -15 "$RUNNER_TEMP/c.log"; bad "copy-$code"; }
+          done
+          mv "$conda" "$conda.real"
+          printf '#!/usr/bin/env bash\nif [ "$1" = list ]; then exit 27; fi\nexec "%s" "$@"\n' "$conda.real" > "$conda"
+          chmod +x "$conda"
+          create old no-list-old
+          a="$exit_code $python $link $(ls -d "$root/envs/no-list-old" 2>/dev/null | wc -l | tr -d ' ')"
+          create new no-list-new
+          b="$exit_code $python $link $(ls -d "$root/envs/no-list-new" 2>/dev/null | wc -l | tr -d ' ')"
+          echo "RESULT $VERSION $RUNNER_OS: failing list, new environment, old: $a, new: $b"
+          [ "$a" = "$b" ] || bad "failing list differs"
+          create old copy-old -f
+          a="$exit_code $python $link"
+          create new copy-new -f
+          b="$exit_code $python $link"
+          echo "RESULT $VERSION $RUNNER_OS: failing list, existing environment, old: $a, new: $b"
+          [ "$a" = "$b" ] || bad "failing list with -f differs"
+          mv -f "$conda.real" "$conda"
+          pyenv virtualenvs
+          echo "DONE $VERSION $RUNNER_OS: unexpected results: $failed"
+          exit "$failed"
