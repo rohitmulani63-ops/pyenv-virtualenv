@@ -1,0 +1,142 @@
+name: ci-check
+
+on:
+  push:
+    branches: ['ci-check/conda-envs-1']
+
+permissions:
+  contents: read
+
+env:
+  PYENV_SHA: 6b667d719a63dc382bb50d9dddfb7fba1131013f
+  # the unchanged plugin
+  PLUGIN_SHA: 966b74de2591ec248502293af4f238cd6d4f9ac3
+
+jobs:
+  conda-envs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        conda: [miniforge3-26.11.0-0, miniforge3-26.1.0-0, miniforge3-24.11.3-2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          path: plugin
+      - name: existing environments of a user, then pyenv virtualenv
+        env:
+          VERSION: ${{ matrix.conda }}
+        run: |
+          # GitHub runs this with -e; failures are handled one by one here
+          set +e -u
+          failed=0
+          bad() { echo "SETUP OR CONTROL FAILED: $*"; failed=1; }
+
+          echo "== the plugin is the unchanged one"
+          git -C plugin cat-file -e "$PLUGIN_SHA" || { bad "no plugin commit"; exit 1; }
+          git -C plugin diff --stat "$PLUGIN_SHA" HEAD -- . ':!.github' | tee "$RUNNER_TEMP/plugin-diff"
+          [ ! -s "$RUNNER_TEMP/plugin-diff" ] || { bad "plugin differs"; exit 1; }
+          grep -n 'conda create' plugin/bin/pyenv-virtualenv
+
+          # a new home folder without any settings
+          unset CONDA
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          cd "$HOME"
+          echo "conda variables: $(env | grep -i '^conda' || echo none)"
+
+          export PYENV_ROOT="$HOME/.pyenv"
+          git init -q "$PYENV_ROOT"
+          git -C "$PYENV_ROOT" fetch -q --depth 1 https://github.com/pyenv/pyenv.git "$PYENV_SHA"
+          git -C "$PYENV_ROOT" checkout -q FETCH_HEAD
+          [ "$(git -C "$PYENV_ROOT" rev-parse HEAD)" = "$PYENV_SHA" ] || { bad "no pyenv"; exit 1; }
+          cp -R "$GITHUB_WORKSPACE/plugin" "$PYENV_ROOT/plugins/pyenv-virtualenv"
+          export PATH="$PYENV_ROOT/bin:$PATH"
+          build="$PYENV_ROOT/plugins/python-build/bin/python-build"
+
+          echo "== installs: by pyenv, for the whole machine by root, and the user's own"
+          pyenv install "$VERSION" > "$RUNNER_TEMP/i1.log" 2>&1 || { tail -30 "$RUNNER_TEMP/i1.log"; exit 1; }
+          sudo env HOME=/root "$build" "$VERSION" /opt/conda > "$RUNNER_TEMP/i2.log" 2>&1 || { tail -30 "$RUNNER_TEMP/i2.log"; exit 1; }
+          "$build" "$VERSION" "$HOME/miniforge3" > "$RUNNER_TEMP/i3.log" 2>&1 || { tail -30 "$RUNNER_TEMP/i3.log"; exit 1; }
+          machine=/opt/conda/bin/conda
+          own="$HOME/miniforge3/bin/conda"
+          inner="$PYENV_ROOT/versions/$VERSION/bin/conda"
+          for c in "$inner" "$machine" "$own"; do echo "$c: $("$c" --version)"; done
+          if [ -w /opt/conda/conda-meta/history ]; then bad "the user can write to /opt/conda"; fi
+          echo "settings files in the home folder: $(ls -A "$HOME" | tr '\n' ' ')"
+          "$inner" config --show envs_dirs
+          "$inner" config --show-sources
+
+          mark() { echo "made by the user" > "$1/marker.txt"; ls -di "$1"; }
+          state() { if [ -f "$1/marker.txt" ]; then echo there; else echo GONE; fi; }
+          folders() {
+            echo "-- folders $1"
+            ls -d "$HOME"/.conda/envs/* "$HOME"/miniforge3/envs/* "$PYENV_ROOT"/versions/* "$PYENV_ROOT/versions/$VERSION"/envs/* 2>/dev/null
+            "$inner" env list
+          }
+          # name of the new virtualenv, folder with the marker
+          run_case() {
+            local name="$1" dir="$2"
+            echo "marker before: $(state "$dir")"
+            [ "$(state "$dir")" = there ] || bad "no marker before $name"
+            folders before
+            echo "-- pyenv virtualenv $VERSION $name"
+            pyenv virtualenv "$VERSION" "$name" < /dev/null > "$RUNNER_TEMP/out.log" 2>&1
+            code=$?
+            echo "exit $code"
+            sed 's/^/   | /' "$RUNNER_TEMP/out.log"
+            folders after
+            ls -di "$dir" || true
+            new=no
+            if [ -x "$PYENV_ROOT/versions/$VERSION/envs/$name/bin/python" ]; then new=yes; fi
+            echo "RESULT $VERSION: pyenv virtualenv $name: exit $code, new env with python: $new, marker of the user: $(state "$dir")"
+          }
+
+          echo "== conda alone: ways to pass the python of the base environment"
+          "$inner" list python --full-name --export | tee "$RUNNER_TEMP/spec.txt"
+          spec="$(grep -v "^#" "$RUNNER_TEMP/spec.txt")"
+          probe() {
+            local name="$1"; shift
+            "$inner" create --yes --name "$name" "$@" > "$RUNNER_TEMP/p.log" 2>&1
+            local code=$? has=no
+            if [ -x "$PYENV_ROOT/versions/$VERSION/envs/$name/bin/python" ]; then has=yes; fi
+            echo "RESULT $VERSION: conda create, $name: exit $code, python: $has"
+            [ "$has" = yes ] || sed "s/^/   | /" "$RUNNER_TEMP/p.log"
+          }
+          probe by-pipe --file <("$inner" list python --full-name --export)
+          probe by-file --file "$RUNNER_TEMP/spec.txt"
+          probe by-argument "$spec"
+          probe plain python
+          [ -x "$PYENV_ROOT/versions/$VERSION/envs/plain/bin/python" ] || bad "conda itself cannot create an environment"
+
+          echo "== (b) control: the user's env is keep, the new one is bar"
+          "$machine" create --yes --name keep python > "$RUNNER_TEMP/c.log" 2>&1 || { tail -30 "$RUNNER_TEMP/c.log"; bad "create keep"; }
+          grep -i 'environment location' "$RUNNER_TEMP/c.log"
+          [ -d "$HOME/.conda/envs/keep/conda-meta" ] || bad "keep is not in ~/.conda/envs"
+          mark "$HOME/.conda/envs/keep"
+          run_case bar "$HOME/.conda/envs/keep"
+          b="$(state "$HOME/.conda/envs/keep")"
+          [ "$b" = there ] || bad "control lost its marker"
+
+          echo "== (a) the same name in the conda for the whole machine"
+          "$machine" create --yes --name foo python > "$RUNNER_TEMP/c.log" 2>&1 || { tail -30 "$RUNNER_TEMP/c.log"; bad "create foo"; }
+          grep -i 'environment location' "$RUNNER_TEMP/c.log"
+          [ -d "$HOME/.conda/envs/foo/conda-meta" ] || bad "foo is not in ~/.conda/envs"
+          mark "$HOME/.conda/envs/foo"
+          echo "marker after a pause without pyenv: $(sleep 5; state "$HOME/.conda/envs/foo")"
+          run_case foo "$HOME/.conda/envs/foo"
+          a="$(state "$HOME/.conda/envs/foo")"
+
+          echo "== (c) the same name in the user's own conda"
+          "$own" create --yes --name baz python > "$RUNNER_TEMP/c.log" 2>&1 || { tail -30 "$RUNNER_TEMP/c.log"; bad "create baz"; }
+          grep -i 'environment location' "$RUNNER_TEMP/c.log"
+          [ -d "$HOME/miniforge3/envs/baz/conda-meta" ] || bad "baz is not in ~/miniforge3/envs"
+          mark "$HOME/miniforge3/envs/baz"
+          run_case baz "$HOME/miniforge3/envs/baz"
+          c="$(state "$HOME/miniforge3/envs/baz")"
+
+          echo "RESULT $VERSION ($("$inner" --version)): (a) marker $a, (b) control marker $b, (c) marker $c"
+          exit "$failed"
