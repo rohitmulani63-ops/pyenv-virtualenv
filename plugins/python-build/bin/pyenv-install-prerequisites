@@ -57,6 +57,18 @@ use_apt() {
   "${sudo[@]}" apt-get install -yq "${prerequisites[@]}" ${all:+"${optional[@]}"}
 }
 
+use_homebrew() {
+  prerequisites=(
+    openssl@3 openssl readline sqlite3 xz tcl-tk@8 libb2 zstd zlib pkgconfig
+  )
+  optional=(
+    gdbm mpdecimal
+  )
+
+  # Homebrew refuses to run as root. By default, it asks before installing and upgrades installed formulae.
+  HOMEBREW_NO_ASK=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install "${prerequisites[@]}" ${all:+"${optional[@]}"}
+}
+
 use_dnf() {
   prerequisites=(
     make gcc patch zlib-devel bzip2 bzip2-devel readline-devel sqlite sqlite-devel
@@ -99,8 +111,10 @@ set_sudo() {
 eval "$(python-build --lib)"
 detect_platform
 
+if [[ $distro == "macos "* ]] && command -v brew >/dev/null; then
+  use_homebrew
 # Package names and repositories can differ in other distros with dnf.
-if [[ $distro == "fedora "* ]] && command -v dnf >/dev/null; then
+elif [[ $distro == "fedora "* ]] && command -v dnf >/dev/null; then
   use_dnf
 elif [[ $distro == "arch "* ]] && command -v pacman >/dev/null; then
   use_pacman
