@@ -11,6 +11,10 @@ liblzma-dev libzstd-dev"
   optional="libgdbm-dev libmpdec-dev"
   optional_ubuntu24="libgdbm-dev"
 
+  prerequisites_homebrew="openssl@3 openssl readline sqlite3 xz tcl-tk@8 libb2 \
+zstd zlib pkgconfig"
+  optional_homebrew="gdbm mpdecimal"
+
   prerequisites_fedora="make gcc patch zlib-devel bzip2 bzip2-devel readline-devel \
 sqlite sqlite-devel tk8-devel libffi-devel xz-devel libuuid-devel gdbm-libs \
 libnsl2 libzstd-devel"
@@ -131,6 +135,35 @@ echo 'detect_platform() {
   unstub dnf
   unstub apt-get
   unstub id
+}
+
+@test "installs with Homebrew in MacOS" {
+  stub_detect_platform "macos 26.1"
+  stub brew "install ${prerequisites_homebrew} : test \"\$HOMEBREW_NO_INSTALL_UPGRADE\" = 1"
+
+  run pyenv-install-prerequisites
+
+  assert_success
+  unstub brew
+}
+
+@test "installs optional prerequisites with --all in MacOS" {
+  stub_detect_platform "macos 26.1"
+  stub brew "install ${prerequisites_homebrew} ${optional_homebrew} : true"
+
+  run pyenv-install-prerequisites --all
+
+  assert_success
+  unstub brew
+}
+
+@test "fails in other systems with Homebrew" {
+  stub brew
+
+  PATH="$(path_without apt-get)" run pyenv-install-prerequisites
+
+  assert_failure "pyenv: installing build prerequisites is not supported on this system"
+  unstub brew
 }
 
 @test "installs with dnf in Fedora" {
